@@ -32,6 +32,7 @@ We add a configurable delay between calls (default 0.5s).
 #   MAVEN_BASE_URL   - override for internal Nexus/JFrog (default search.maven.org)
 
 _FETCH_VERSIONS_PY = """
+import http.client
 import json
 import os
 import sys
@@ -44,6 +45,24 @@ group    = os.environ["MAVEN_GROUP"]
 artifact = os.environ["MAVEN_ARTIFACT"]
 max_rows = int(os.environ.get("MAVEN_MAX_ROWS", "200"))
 base_url = os.environ.get("MAVEN_BASE_URL", "https://search.maven.org")
+
+# search.maven.org intermittently stalls on a request it otherwise answers in
+# under a second, so give up early and ask again. The last attempt waits longer
+# for a server that is slow rather than stuck.
+TIMEOUTS = (10, 10, 10, 45)
+
+def get_json(url):
+    for attempt, timeout in enumerate(TIMEOUTS, 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "bazel-maven-wildcard/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (OSError, http.client.HTTPException) as e:
+            code = getattr(e, "code", None)
+            permanent = code is not None and code < 500 and code != 429
+            if permanent or attempt == len(TIMEOUTS):
+                raise
+            time.sleep(2 ** (attempt - 1))
 
 versions = []
 start    = 0
@@ -59,9 +78,7 @@ while True:
     url = "{}/solrsearch/select?{}".format(base_url, params)
 
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "bazel-maven-wildcard/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = get_json(url)
     except urllib.error.HTTPError as e:
         print("HTTP {} fetching {}".format(e.code, url), file=sys.stderr)
         sys.exit(1)
@@ -187,7 +204,7 @@ def fetch_versions(ctx, group, artifact, maven_base_url = "https://search.maven.
     result = ctx.execute(
         ["python3", "-c", _FETCH_VERSIONS_PY],
         environment = env,
-        timeout = 120,  # 2 min; large artifacts (e.g. jackson) have many versions
+        timeout = 600,  # leaves room for retries on every page
         quiet = True,
     )
 

@@ -14,6 +14,7 @@ Requires: PyYAML, Python 3.8+
 No other dependencies.
 """
 
+import http.client
 import json
 import os
 import sys
@@ -130,6 +131,24 @@ def latest_in_range(versions: list[str], rng: dict, exclude_pre: bool = True) ->
     return best
 
 
+# Mirrors the retry policy in extensions/maven_search.bzl.
+TIMEOUTS = (10, 10, 10, 45)
+
+
+def get_json(url: str) -> dict:
+    for attempt, timeout in enumerate(TIMEOUTS, 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "bazel-maven-wildcard-smoke/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read())
+        except (OSError, http.client.HTTPException) as e:
+            code = getattr(e, "code", None)
+            permanent = code is not None and code < 500 and code != 429
+            if permanent or attempt == len(TIMEOUTS):
+                raise
+            time.sleep(2 ** (attempt - 1))
+
+
 def fetch_versions(group: str, artifact: str, base_url: str = "https://search.maven.org") -> list[str]:
     versions = []
     start = 0
@@ -142,9 +161,7 @@ def fetch_versions(group: str, artifact: str, base_url: str = "https://search.ma
             "start": start,
         })
         url = f"{base_url}/solrsearch/select?{params}"
-        req = urllib.request.Request(url, headers={"User-Agent": "bazel-maven-wildcard-smoke/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read())
+        data = get_json(url)
         docs = data["response"]["docs"]
         if not docs:
             break
